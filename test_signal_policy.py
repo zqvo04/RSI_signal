@@ -108,6 +108,27 @@ class SignalPolicyTests(unittest.TestCase):
         assert "SECRET_TOKEN_VALUE" not in str(caught.exception)
         assert caught.exception.__suppress_context__ and caught.exception.__cause__ is None
 
+    def test_telegram_retries_only_when_never_sent(self):
+        refused = main.urllib3.exceptions.MaxRetryError(
+            None, "/sendMessage", main.urllib3.exceptions.NewConnectionError(None, "refused")
+        )
+        ok = main.requests.Response()
+        ok.status_code = 200
+        with patch.dict(main.os.environ, {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}), patch(
+            "main.requests.post", side_effect=[main.requests.ConnectionError(refused), ok]
+        ) as post, patch("main.time.sleep"):
+            main.send_telegram_message("hi")
+        assert post.call_count == 2
+
+    def test_telegram_does_not_retry_after_request_sent(self):
+        for error in (main.requests.ReadTimeout("slow"), main.requests.ConnectionError("Connection aborted.")):
+            with patch.dict(main.os.environ, {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}), patch(
+                "main.requests.post", side_effect=error
+            ) as post, patch("main.time.sleep"):
+                with self.assertRaises(RuntimeError):
+                    main.send_telegram_message("hi")
+            assert post.call_count == 1
+
     def test_flush_sends_once_and_clears(self):
         main._pending_signals[:] = [("BTC", "LONG", "1h", "RSI"), ("ETH", "LONG", "1h", "RSI")]
         with patch("main.send_telegram_message") as send:
