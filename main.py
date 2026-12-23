@@ -10,6 +10,8 @@ Stochastic (KDJ) assumptions (documented here and in code):
 These parameters mirror OKX KDJ implementation on their platform.
 """
 
+import http.client
+import json
 import logging
 import os
 import time
@@ -20,7 +22,6 @@ import numpy as np
 import pandas as pd
 import pandas_ta as ta
 import requests
-import urllib3
 
 # Change this list to add or remove USDT-margined perpetual futures.
 WATCHLIST = [
@@ -901,37 +902,39 @@ def send_telegram_message(message: str) -> None:
     if not token or not chat_id:
         raise RuntimeError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be configured.")
 
+    body = json.dumps({"chat_id": chat_id, "text": message}).encode()
     for attempt in range(1, 4):
+        # Steps run in order; `phase` says how far this attempt got when it failed.
+        phase = "connect"
+        conn = http.client.HTTPSConnection("api.telegram.org", timeout=15)
         try:
-            response = requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat_id, "text": message},
-                timeout=15,
+            conn.connect()  # TCP + TLS handshake: nothing sent yet.
+            phase = "send"
+            conn.request(
+                "POST", f"/bot{token}/sendMessage", body=body, headers={"Content-Type": "application/json"}
             )
+            phase = "response"
+            response = conn.getresponse()
+            status, text = response.status, response.read().decode("utf-8", "replace")
             break
-        except requests.RequestException as error:
-            # Log/raise class names only: the request URL embeds the bot token.
-            inner = error.args[0] if error.args and isinstance(error.args[0], Exception) else None
-            reason = getattr(inner, "reason", None)
-            cause = f"{type(error).__name__}/{type(reason or inner).__name__ if (reason or inner) else '-'}"
-            # Retry only when the connection never opened, so Telegram cannot have received the
-            # message; after it was sent (reset, read timeout) a retry could post it twice.
-            never_sent = isinstance(error, requests.ConnectTimeout) or isinstance(
-                reason, urllib3.exceptions.NewConnectionError
-            )
-            if not never_sent or attempt == 3:
+        except (OSError, http.client.HTTPException) as error:
+            # Class names only: the request path embeds the bot token.
+            cause = f"{phase}/{type(error).__name__}"
+            # Before the whole request left us (connect/send), Telegram cannot have it, so resending
+            # is safe. After that it may already be delivered, so resending could post it twice.
+            if phase == "response" or attempt == 3:
                 raise RuntimeError(f"Telegram sendMessage request failed: {cause}") from None
-            logging.warning("Telegram sendMessage attempt %d failed before sending (%s); retrying", attempt, cause)
+            logging.warning("Telegram sendMessage attempt %d failed before delivery (%s); retrying", attempt, cause)
             time.sleep(5 * attempt)
-    if not response.ok:
-        description = response.text
+        finally:
+            conn.close()
+    if status >= 400:
+        description = text
         try:
-            description = response.json().get("description", description)
-        except ValueError:
+            description = json.loads(text).get("description", description)
+        except (ValueError, AttributeError):
             pass
-        raise RuntimeError(
-            f"Telegram sendMessage failed ({response.status_code}): {description}"
-        )
+        raise RuntimeError(f"Telegram sendMessage failed ({status}): {description}")
 
 
 def format_rsi_message(coin: str, timeframe: str, side: str, previous: pd.Series, current: pd.Series) -> str:

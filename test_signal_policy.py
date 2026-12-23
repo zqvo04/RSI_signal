@@ -97,37 +97,62 @@ class SignalPolicyTests(unittest.TestCase):
             " ⚡️ 1h: Engulfing",
         ]
 
+    @staticmethod
+    def _fake_telegram(fail_at=None, error=ConnectionResetError("reset"), status=200, body='{"ok":true}'):
+        """Fake HTTPSConnection that fails at one step ("connect", "send", "response") for the first call only."""
+        calls = []
+
+        def factory(*args, **kwargs):
+            conn = Mock()
+            first = not calls
+            calls.append(conn)
+
+            def step(name):
+                return Mock(side_effect=error) if first and fail_at == name else Mock()
+
+            conn.connect = step("connect")
+            conn.request = step("send")
+            conn.getresponse = step("response")
+            conn.getresponse.return_value.status = status
+            conn.getresponse.return_value.read.return_value = body.encode()
+            return conn
+
+        return factory, calls
+
+    def _send(self, factory, token="t"):
+        with patch.dict(main.os.environ, {"TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": "1"}), patch(
+            "main.http.client.HTTPSConnection", side_effect=factory
+        ), patch("main.time.sleep"):
+            main.send_telegram_message("hi")
+
+    def test_telegram_retries_when_request_never_left(self):
+        for phase in ("connect", "send"):
+            factory, calls = self._fake_telegram(fail_at=phase)
+            self._send(factory)
+            assert len(calls) == 2, phase
+            assert calls[1].getresponse.called
+
+    def test_telegram_does_not_retry_after_request_sent(self):
+        for error in (ConnectionResetError("reset"), main.http.client.RemoteDisconnected("closed"), TimeoutError()):
+            factory, calls = self._fake_telegram(fail_at="response", error=error)
+            with self.assertRaises(RuntimeError) as caught:
+                self._send(factory)
+            assert len(calls) == 1
+            assert "response/" in str(caught.exception)
+
     def test_telegram_network_error_hides_token(self):
         token = "123456789:SECRET_TOKEN_VALUE"
-        leak = main.requests.ConnectionError(f"Max retries exceeded with url: /bot{token}/sendMessage")
-        with patch.dict(main.os.environ, {"TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": "1"}), patch(
-            "main.requests.post", side_effect=leak
-        ):
-            with self.assertRaises(RuntimeError) as caught:
-                main.send_telegram_message("hi")
+        factory, _ = self._fake_telegram(fail_at="response", error=OSError(f"failed /bot{token}/sendMessage"))
+        with self.assertRaises(RuntimeError) as caught:
+            self._send(factory, token=token)
         assert "SECRET_TOKEN_VALUE" not in str(caught.exception)
         assert caught.exception.__suppress_context__ and caught.exception.__cause__ is None
 
-    def test_telegram_retries_only_when_never_sent(self):
-        refused = main.urllib3.exceptions.MaxRetryError(
-            None, "/sendMessage", main.urllib3.exceptions.NewConnectionError(None, "refused")
-        )
-        ok = main.requests.Response()
-        ok.status_code = 200
-        with patch.dict(main.os.environ, {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}), patch(
-            "main.requests.post", side_effect=[main.requests.ConnectionError(refused), ok]
-        ) as post, patch("main.time.sleep"):
-            main.send_telegram_message("hi")
-        assert post.call_count == 2
-
-    def test_telegram_does_not_retry_after_request_sent(self):
-        for error in (main.requests.ReadTimeout("slow"), main.requests.ConnectionError("Connection aborted.")):
-            with patch.dict(main.os.environ, {"TELEGRAM_BOT_TOKEN": "t", "TELEGRAM_CHAT_ID": "1"}), patch(
-                "main.requests.post", side_effect=error
-            ) as post, patch("main.time.sleep"):
-                with self.assertRaises(RuntimeError):
-                    main.send_telegram_message("hi")
-            assert post.call_count == 1
+    def test_telegram_api_error_reports_description(self):
+        factory, _ = self._fake_telegram(status=400, body='{"ok":false,"description":"Bad Request: chat not found"}')
+        with self.assertRaises(RuntimeError) as caught:
+            self._send(factory)
+        assert "(400): Bad Request: chat not found" in str(caught.exception)
 
     def test_flush_sends_once_and_clears(self):
         main._pending_signals[:] = [("BTC", "LONG", "1h", "RSI"), ("ETH", "LONG", "1h", "RSI")]
